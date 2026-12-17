@@ -579,29 +579,81 @@ func (fxt *Fixture) updateEnv(env map[string]string) error {
 		return nil
 	}
 
-	file, err := fxt.Fs.Open(envFile)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	dotenv, err := godotenv.Parse(file)
+	existing, err := afero.ReadFile(fxt.Fs, envFile)
 	if err != nil {
 		return err
 	}
 
+	// Parsed only to refuse a file godotenv cannot read, as before. The file
+	// is not rebuilt from this map: that would drop comments and `export`,
+	// reorder keys, and replace ${VAR} references and $ text with their
+	// expanded values.
+	if _, err := godotenv.Unmarshal(string(existing)); err != nil {
+		return err
+	}
+
+	values := make(map[string]string, len(env))
 	for key, value := range env {
 		parsed, err := parsers.ParseQuery(value, fxt.Responses)
 		if err != nil {
 			return err
 		}
 
-		dotenv[key] = parsed
+		values[key] = parsed
 	}
 
-	content, err := godotenv.Marshal(dotenv)
-	if err != nil {
-		return err
+	// Rewrite only the lines that set one of the fixture's keys, and append
+	// the keys the file does not have yet.
+	lines := strings.Split(string(existing), "\n")
+	written := make(map[string]bool, len(values))
+	for i, line := range lines {
+		key, prefix, comment, ok := envLineKey(line)
+		if !ok {
+			continue
+		}
+		value, set := values[key]
+		if !set {
+			continue
+		}
+		formatted, err := godotenv.Marshal(map[string]string{key: value})
+		if err != nil {
+			return err
+		}
+		rewritten := prefix + formatted + comment
+		if strings.HasSuffix(line, "\r") {
+			rewritten += "\r"
+		}
+		lines[i] = rewritten
+		written[key] = true
+	}
+
+	content := strings.Join(lines, "\n")
+
+	missing := make(map[string]string)
+	for key, value := range values {
+		if !written[key] {
+			missing[key] = value
+		}
+	}
+	if len(missing) > 0 {
+		added, err := godotenv.Marshal(missing)
+		if err != nil {
+			return err
+		}
+		// Keep appended lines on the file's own line ending.
+		nl := "\n"
+		if strings.Contains(string(existing), "\r\n") {
+			nl = "\r\n"
+			added = strings.ReplaceAll(added, "\n", "\r\n")
+		}
+		switch {
+		case content == "":
+			content = added
+		case strings.HasSuffix(content, "\n"):
+			content += added + nl
+		default:
+			content += nl + added
+		}
 	}
 
 	if err := afero.WriteFile(fxt.Fs, envFile, []byte(content), os.ModePerm); err != nil {
@@ -609,6 +661,81 @@ func (fxt *Fixture) updateEnv(env map[string]string) error {
 	}
 
 	return nil
+}
+
+// envLineKey returns the variable a dotenv line assigns, the text before it
+// (indentation and an optional `export` prefix) and any inline comment after
+// the value, so a rewrite can keep all three. Blank lines and comments assign
+// nothing. The `export` handling mirrors godotenv's locateKeyName: the prefix
+// counts only when the byte after "export" is a space character (tab
+// included), so `export<TAB>KEY=` is an assignment and a key literally named
+// exportFOO is left alone.
+func envLineKey(line string) (key, prefix, comment string, ok bool) {
+	trimmed := strings.TrimLeft(line, " \t\v\f\r")
+	if after, found := strings.CutPrefix(trimmed, "export"); found && after != "" && isEnvSpace(after[0]) {
+		trimmed = strings.TrimLeft(after, " \t\v\f\r")
+	}
+	prefix = line[:len(line)-len(trimmed)]
+
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", "", "", false
+	}
+
+	idx := strings.IndexAny(trimmed, "=:")
+	if idx <= 0 {
+		return "", "", "", false
+	}
+
+	key = strings.TrimSpace(trimmed[:idx])
+	if key == "" || strings.ContainsAny(key, " \t") {
+		return "", "", "", false
+	}
+
+	return key, prefix, envInlineComment(trimmed[idx+1:]), true
+}
+
+// isEnvSpace reports whether b is a space character in godotenv's isSpace set
+// (space, tab, vertical tab, form feed, carriage return).
+func isEnvSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\v', '\f', '\r':
+		return true
+	}
+	return false
+}
+
+// envInlineComment returns the inline comment suffix of a dotenv value
+// (starting at the whitespace before '#'), or "" when there is none. A '#'
+// inside single or double quotes is part of the value, not a comment.
+func envInlineComment(value string) string {
+	value = strings.TrimSuffix(value, "\r")
+	var quote byte
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '#':
+			if i > 0 && (value[i-1] == ' ' || value[i-1] == '\t') {
+				start := i - 1
+				for start > 0 && (value[start-1] == ' ' || value[start-1] == '\t') {
+					start--
+				}
+				return value[start:]
+			}
+		}
+	}
+	return ""
 }
 
 // isNameIn will search if the current fixture is in the skip list

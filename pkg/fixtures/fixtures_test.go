@@ -1207,3 +1207,53 @@ func TestSkipRemoveFlagIfEditIsTrue(t *testing.T) {
 	_, err = fxt.Execute(context.Background(), "")
 	require.NoError(t, err)
 }
+
+func TestUpdateEnvKeepsExistingContent(t *testing.T) {
+	// In-memory filesystem only: no real env file is read or written.
+	// All values are synthetic.
+	fs := afero.NewMemMapFs()
+	fxt := Fixture{
+		Fs: fs,
+		Responses: map[string]gjson.Result{
+			"cus": gjson.Parse(`{"id": "cus_123"}`),
+		},
+		FixtureData: FixtureData{
+			Env: map[string]string{
+				"CUSTOMER_ID":  "${cus:id}",
+				"PRICE_LOOKUP": "basic",
+			},
+		},
+	}
+
+	wd, _ := os.Getwd()
+	envFile := filepath.Join(wd, ".env")
+	require.NoError(t, fs.MkdirAll(wd, os.ModePerm))
+
+	before := `# Database
+DB_USER=app
+DB_PASSWORD="pa$SW0RD"
+DATABASE_URL="postgres://${DB_USER}@localhost/db"
+PRICE_LABEL="only $5"
+export API_HOST=example.test # staging
+CUSTOMER_ID=cus_old
+`
+	require.NoError(t, afero.WriteFile(fs, envFile, []byte(before), os.ModePerm))
+
+	require.NoError(t, fxt.UpdateEnv())
+
+	// Only CUSTOMER_ID changes and PRICE_LOOKUP is added; every other line,
+	// including comments, the export, $ values and the ${DB_USER} reference,
+	// stays.
+	expected := `# Database
+DB_USER=app
+DB_PASSWORD="pa$SW0RD"
+DATABASE_URL="postgres://${DB_USER}@localhost/db"
+PRICE_LABEL="only $5"
+export API_HOST=example.test # staging
+CUSTOMER_ID="cus_123"
+PRICE_LOOKUP="basic"
+`
+	after, err := afero.ReadFile(fs, envFile)
+	require.NoError(t, err)
+	require.Equal(t, expected, string(after))
+}
